@@ -1,0 +1,787 @@
+diff --git a/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/MainMenuFragment.java b/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/MainMenuFragment.java
+index 0c83369..0eb05db 100644
+--- a/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/MainMenuFragment.java
++++ b/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/MainMenuFragment.java
+@@ -66,6 +66,8 @@ public class MainMenuFragment extends Fragment {
+         mDiscordButton.setOnClickListener(v -> Tools.openURL(requireActivity(), getString(R.string.social_media_invite)));
+         mCustomControlButton.setOnClickListener(v -> startActivity(new Intent(requireContext(), CustomControlsActivity.class)));
+         mInstallJarButton.setOnClickListener(v -> runInstallerWithConfirmation());
++        view.findViewById(R.id.mods_manager_button).setOnClickListener(v ->
++                Tools.swapFragment(requireActivity(), ModsManagerFragment.class, ModsManagerFragment.TAG, null));
+         mEditProfileButton.setOnClickListener(v -> mVersionSpinner.openProfileEditor(requireActivity()));
+ 
+         mPlayButton.setOnClickListener(v -> {
+diff --git a/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/ModsManagerFragment.java b/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/ModsManagerFragment.java
+new file mode 100644
+index 0000000..397c66f
+--- /dev/null
++++ b/app_pojavlauncher/src/main/java/net/kdt/pojavlaunch/fragments/ModsManagerFragment.java
+@@ -0,0 +1,521 @@
++package net.kdt.pojavlaunch.fragments;
++
++import android.content.ContentResolver;
++import android.content.Context;
++import android.net.Uri;
++import android.os.Bundle;
++import android.provider.DocumentsContract;
++import android.text.TextUtils;
++import android.view.View;
++import android.view.inputmethod.EditorInfo;
++import android.widget.ArrayAdapter;
++import android.widget.Button;
++import android.widget.CheckBox;
++import android.widget.EditText;
++import android.widget.ListView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import androidx.activity.result.ActivityResultLauncher;
++import androidx.activity.result.contract.ActivityResultContracts;
++import androidx.annotation.NonNull;
++import androidx.annotation.Nullable;
++import androidx.appcompat.app.AlertDialog;
++import androidx.documentfile.provider.DocumentFile;
++import androidx.fragment.app.Fragment;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import net.kdt.pojavlaunch.PojavApplication;
++import net.kdt.pojavlaunch.R;
++import net.kdt.pojavlaunch.Tools;
++import net.kdt.pojavlaunch.instances.Instance;
++import net.kdt.pojavlaunch.instances.Instances;
++import net.kdt.pojavlaunch.utils.DownloadUtils;
++
++import org.apache.commons.io.IOUtils;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipInputStream;
++
++/**
++ * Screen for managing mods and resource packs of the selected instance.
++ * Mods can be added from local .jar files or downloaded from Modrinth,
++ * resource packs can be moved from the Download folder into the instance.
++ */
++public class ModsManagerFragment extends Fragment {
++    public static final String TAG = "ModsManagerFragment";
++    private static final String MODRINTH = "https://api.modrinth.com/v2";
++    private static final String DISABLED_SUFFIX = ".disabled";
++
++    private File mGameDir, mModsDir, mPacksDir;
++    private String mMcVersion, mLoader;
++
++    private View mPanelInstalled, mPanelSearch, mPanelPacks;
++    private ListView mInstalledList, mSearchList, mPacksList;
++    private TextView mSearchStatus;
++    private EditText mSearchInput;
++    private CheckBox mDeleteSource;
++
++    private final List<File> mInstalledFiles = new ArrayList<>();
++    private final List<File> mPackFiles = new ArrayList<>();
++    private final List<JsonObject> mSearchHits = new ArrayList<>();
++
++    private final ActivityResultLauncher<String[]> mPickJars = registerForActivityResult(
++            new ActivityResultContracts.OpenMultipleDocuments(), uris -> {
++                if (uris != null && !uris.isEmpty()) importJars(uris);
++            });
++
++    private final ActivityResultLauncher<String[]> mPickPackZips = registerForActivityResult(
++            new ActivityResultContracts.OpenMultipleDocuments(), uris -> {
++                if (uris != null && !uris.isEmpty()) importPackZips(uris);
++            });
++
++    private final ActivityResultLauncher<Uri> mPickPackFolder = registerForActivityResult(
++            new ActivityResultContracts.OpenDocumentTree(), uri -> {
++                if (uri != null) importPackFolder(uri);
++            });
++
++    public ModsManagerFragment() {
++        super(R.layout.fragment_mods_manager);
++    }
++
++    @Override
++    public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
++        Instance instance = Instances.loadSelectedInstance();
++        if (instance == null) {
++            Toast.makeText(requireContext(), R.string.no_instance, Toast.LENGTH_LONG).show();
++            Tools.removeCurrentFragment(requireActivity());
++            return;
++        }
++        mGameDir = instance.getGameDirectory();
++        mModsDir = new File(mGameDir, "mods");
++        mPacksDir = new File(mGameDir, "resourcepacks");
++        detectVersion(instance.versionId);
++
++        TextView info = view.findViewById(R.id.mods_instance_info);
++        info.setText(getString(R.string.mods_instance_info,
++                instance.name == null ? "" : instance.name,
++                mMcVersion == null ? "?" : mMcVersion,
++                mLoader == null ? getString(R.string.mods_loader_vanilla) : mLoader));
++
++        mPanelInstalled = view.findViewById(R.id.mods_panel_installed);
++        mPanelSearch = view.findViewById(R.id.mods_panel_search);
++        mPanelPacks = view.findViewById(R.id.mods_panel_packs);
++        mInstalledList = view.findViewById(R.id.mods_installed_list);
++        mSearchList = view.findViewById(R.id.mods_search_list);
++        mPacksList = view.findViewById(R.id.packs_installed_list);
++        mSearchStatus = view.findViewById(R.id.mods_search_status);
++        mSearchInput = view.findViewById(R.id.mods_search_input);
++        mDeleteSource = view.findViewById(R.id.packs_delete_source);
++
++        view.findViewById(R.id.mods_tab_installed).setOnClickListener(v -> showPanel(mPanelInstalled));
++        view.findViewById(R.id.mods_tab_search).setOnClickListener(v -> showPanel(mPanelSearch));
++        view.findViewById(R.id.mods_tab_packs).setOnClickListener(v -> showPanel(mPanelPacks));
++
++        view.findViewById(R.id.mods_add_jar).setOnClickListener(v -> mPickJars.launch(new String[]{"*/*"}));
++        view.findViewById(R.id.packs_pick_zip).setOnClickListener(v ->
++                mPickPackZips.launch(new String[]{"application/zip", "application/x-zip-compressed", "application/octet-stream"}));
++        view.findViewById(R.id.packs_pick_folder).setOnClickListener(v -> mPickPackFolder.launch(downloadFolderUri()));
++
++        Button searchButton = view.findViewById(R.id.mods_search_button);
++        searchButton.setOnClickListener(v -> runSearch());
++        mSearchInput.setOnEditorActionListener((v, actionId, event) -> {
++            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
++                runSearch();
++                return true;
++            }
++            return false;
++        });
++
++        mInstalledList.setOnItemClickListener((p, v, pos, id) -> { if (pos < mInstalledFiles.size()) onInstalledModClick(mInstalledFiles.get(pos)); });
++        mPacksList.setOnItemClickListener((p, v, pos, id) -> { if (pos < mPackFiles.size()) onPackClick(mPackFiles.get(pos)); });
++        mSearchList.setOnItemClickListener((p, v, pos, id) -> { if (pos < mSearchHits.size()) onSearchHitClick(mSearchHits.get(pos)); });
++
++        if (mLoader == null) mSearchStatus.setText(R.string.mods_vanilla_warning);
++        refreshInstalled();
++        refreshPacks();
++    }
++
++    private void showPanel(View panel) {
++        mPanelInstalled.setVisibility(panel == mPanelInstalled ? View.VISIBLE : View.GONE);
++        mPanelSearch.setVisibility(panel == mPanelSearch ? View.VISIBLE : View.GONE);
++        mPanelPacks.setVisibility(panel == mPanelPacks ? View.VISIBLE : View.GONE);
++        if (panel == mPanelInstalled) refreshInstalled();
++        if (panel == mPanelPacks) refreshPacks();
++    }
++
++    private void detectVersion(String versionId) {
++        if (versionId == null) return;
++        String lower = versionId.toLowerCase(Locale.ROOT);
++        if (lower.contains("neoforge")) mLoader = "neoforge";
++        else if (lower.contains("forge")) mLoader = "forge";
++        else if (lower.contains("quilt")) mLoader = "quilt";
++        else if (lower.contains("fabric")) mLoader = "fabric";
++
++        mMcVersion = versionId;
++        File versionJson = new File(Tools.DIR_HOME_VERSION + "/" + versionId + "/" + versionId + ".json");
++        try {
++            JsonObject json = JsonParser.parseString(Tools.read(versionJson)).getAsJsonObject();
++            if (json.has("inheritsFrom")) mMcVersion = json.get("inheritsFrom").getAsString();
++            else if (json.has("id")) mMcVersion = json.get("id").getAsString();
++        } catch (Exception e) {
++            if (versionId.startsWith("latest_")) mMcVersion = null;
++        }
++    }
++
++    private static Uri downloadFolderUri() {
++        return DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download");
++    }
++
++    /* ---------------- installed mods ---------------- */
++
++    private void refreshInstalled() {
++        mInstalledFiles.clear();
++        File[] files = mModsDir.listFiles();
++        List<String> names = new ArrayList<>();
++        if (files != null) {
++            Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
++            for (File f : files) {
++                String n = f.getName();
++                if (!n.endsWith(".jar") && !n.endsWith(".jar" + DISABLED_SUFFIX)) continue;
++                mInstalledFiles.add(f);
++                names.add(n.endsWith(DISABLED_SUFFIX)
++                        ? "⛔ " + n.substring(0, n.length() - DISABLED_SUFFIX.length())
++                        : "✅ " + n);
++            }
++        }
++        if (names.isEmpty()) names.add(getString(R.string.mods_empty));
++        mInstalledList.setAdapter(new ArrayAdapter<>(requireContext(), android.R.layout.simple_list_item_1, names));
++    }
++
++    private void onInstalledModClick(File mod) {
++        boolean disabled = mod.getName().endsWith(DISABLED_SUFFIX);
++        new AlertDialog.Builder(requireContext())
++                .setTitle(mod.getName())
++                .setPositiveButton(disabled ? R.string.mods_enable : R.string.mods_disable, (d, w) -> {
++                    String name = mod.getName();
++                    File target = new File(mod.getParentFile(), disabled
++                            ? name.substring(0, name.length() - DISABLED_SUFFIX.length())
++                            : name + DISABLED_SUFFIX);
++                    if (!mod.renameTo(target)) toast(R.string.mods_action_failed);
++                    refreshInstalled();
++                })
++                .setNegativeButton(R.string.mods_delete, (d, w) -> {
++                    if (!mod.delete()) toast(R.string.mods_action_failed);
++                    refreshInstalled();
++                })
++                .setNeutralButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void importJars(List<Uri> uris) {
++        Context ctx = requireContext().getApplicationContext();
++        PojavApplication.sExecutorService.execute(() -> {
++            int ok = 0;
++            for (Uri uri : uris) {
++                String name = Tools.getFileName(ctx, uri);
++                if (name == null || !name.toLowerCase(Locale.ROOT).endsWith(".jar")) continue;
++                try {
++                    copyUriToFile(ctx.getContentResolver(), uri, new File(mModsDir, name));
++                    ok++;
++                } catch (IOException e) {
++                    Tools.showErrorRemote(e);
++                }
++            }
++            int count = ok;
++            ui(() -> {
++                Toast.makeText(ctx, getString(R.string.mods_added_count, count), Toast.LENGTH_SHORT).show();
++                refreshInstalled();
++            });
++        });
++    }
++
++    /* ---------------- Modrinth search ---------------- */
++
++    private void runSearch() {
++        String query = mSearchInput.getText().toString().trim();
++        mSearchStatus.setText(R.string.mods_searching);
++        PojavApplication.sExecutorService.execute(() -> {
++            try {
++                StringBuilder facets = new StringBuilder("[[\"project_type:mod\"]");
++                if (mMcVersion != null) facets.append(",[\"versions:").append(mMcVersion).append("\"]");
++                if (mLoader != null) {
++                    facets.append(",[\"categories:").append(mLoader).append("\"");
++                    if (mLoader.equals("quilt")) facets.append(",\"categories:fabric\"");
++                    facets.append("]");
++                }
++                facets.append("]");
++                String url = MODRINTH + "/search?limit=40&index=relevance"
++                        + "&query=" + enc(query)
++                        + "&facets=" + enc(facets.toString());
++                JsonArray hits = JsonParser.parseString(DownloadUtils.downloadString(url))
++                        .getAsJsonObject().getAsJsonArray("hits");
++                List<JsonObject> result = new ArrayList<>();
++                List<String> names = new ArrayList<>();
++                for (JsonElement e : hits) {
++                    JsonObject o = e.getAsJsonObject();
++                    result.add(o);
++                    names.add(o.get("title").getAsString() + "\n" + str(o, "description")
++                            + "\n⬇ " + o.get("downloads").getAsLong());
++                }
++                ui(() -> {
++                    mSearchHits.clear();
++                    mSearchHits.addAll(result);
++                    mSearchList.setAdapter(new ArrayAdapter<>(requireContext(), android.R.layout.simple_list_item_1, names));
++                    mSearchStatus.setText(getString(R.string.mods_found_count, result.size()));
++                });
++            } catch (Exception e) {
++                ui(() -> mSearchStatus.setText(getString(R.string.mods_search_failed, e.getMessage())));
++            }
++        });
++    }
++
++    private void onSearchHitClick(JsonObject hit) {
++        new AlertDialog.Builder(requireContext())
++                .setTitle(hit.get("title").getAsString())
++                .setMessage(str(hit, "description"))
++                .setPositiveButton(R.string.mods_install, (d, w) -> installFromModrinth(hit.get("project_id").getAsString()))
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void installFromModrinth(String projectId) {
++        mSearchStatus.setText(R.string.mods_downloading);
++        PojavApplication.sExecutorService.execute(() -> {
++            List<String> installed = new ArrayList<>();
++            try {
++                installProject(projectId, new HashSet<>(), installed);
++                ui(() -> {
++                    mSearchStatus.setText(getString(R.string.mods_installed_list, installed.isEmpty() ? "—" : TextUtils.join(", ", installed)));
++                    refreshInstalled();
++                });
++            } catch (Exception e) {
++                ui(() -> mSearchStatus.setText(getString(R.string.mods_install_failed, e.getMessage())));
++            }
++        });
++    }
++
++    /** Download the newest compatible version of a project and its required dependencies */
++    private void installProject(String projectId, Set<String> visited, List<String> installed) throws IOException {
++        if (!visited.add(projectId) || visited.size() > 30) return;
++        StringBuilder url = new StringBuilder(MODRINTH + "/project/" + enc(projectId) + "/version?");
++        if (mLoader != null) {
++            url.append("loaders=").append(enc(mLoader.equals("quilt") ? "[\"quilt\",\"fabric\"]" : "[\"" + mLoader + "\"]"));
++        }
++        if (mMcVersion != null) url.append("&game_versions=").append(enc("[\"" + mMcVersion + "\"]"));
++
++        JsonArray versions = JsonParser.parseString(DownloadUtils.downloadString(url.toString())).getAsJsonArray();
++        if (versions.size() == 0) throw new IOException(getString(R.string.mods_no_compatible, projectId));
++        JsonObject version = versions.get(0).getAsJsonObject();
++
++        JsonArray files = version.getAsJsonArray("files");
++        JsonObject file = files.get(0).getAsJsonObject();
++        for (JsonElement f : files) {
++            if (f.getAsJsonObject().get("primary").getAsBoolean()) { file = f.getAsJsonObject(); break; }
++        }
++        String fileName = file.get("filename").getAsString();
++        File target = new File(mModsDir, fileName);
++        if (!target.exists()) {
++            DownloadUtils.downloadFile(file.get("url").getAsString(), target);
++            installed.add(fileName);
++        }
++
++        JsonArray deps = version.getAsJsonArray("dependencies");
++        if (deps == null) return;
++        for (JsonElement d : deps) {
++            JsonObject dep = d.getAsJsonObject();
++            if (!"required".equals(str(dep, "dependency_type"))) continue;
++            String depProject = str(dep, "project_id");
++            if (!depProject.isEmpty()) installProject(depProject, visited, installed);
++        }
++    }
++
++    /* ---------------- resource packs ---------------- */
++
++    private void refreshPacks() {
++        mPackFiles.clear();
++        List<String> names = new ArrayList<>();
++        File[] files = mPacksDir.listFiles();
++        if (files != null) {
++            Arrays.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
++            for (File f : files) {
++                if (!f.isDirectory() && !f.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) continue;
++                mPackFiles.add(f);
++                names.add((f.isDirectory() ? "📁 " : "📦 ") + f.getName());
++            }
++        }
++        if (names.isEmpty()) names.add(getString(R.string.packs_empty));
++        mPacksList.setAdapter(new ArrayAdapter<>(requireContext(), android.R.layout.simple_list_item_1, names));
++    }
++
++    private void onPackClick(File pack) {
++        new AlertDialog.Builder(requireContext())
++                .setTitle(pack.getName())
++                .setMessage(R.string.packs_delete_confirm)
++                .setPositiveButton(R.string.mods_delete, (d, w) -> {
++                    if (!org.apache.commons.io.FileUtils.deleteQuietly(pack)) toast(R.string.mods_action_failed);
++                    refreshPacks();
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void importPackFolder(Uri treeUri) {
++        Context ctx = requireContext().getApplicationContext();
++        boolean deleteSource = mDeleteSource.isChecked();
++        PojavApplication.sExecutorService.execute(() -> {
++            try {
++                DocumentFile root = DocumentFile.fromTreeUri(ctx, treeUri);
++                if (root == null || !root.isDirectory()) throw new IOException("Not a folder");
++                DocumentFile packRoot = findPackRoot(root, 3);
++                if (packRoot == null) {
++                    ui(() -> toast(R.string.packs_no_mcmeta));
++                    return;
++                }
++                String name = packRoot.getName() != null ? packRoot.getName() : "resourcepack";
++                File target = uniqueFile(mPacksDir, name);
++                copyDocumentTree(ctx.getContentResolver(), packRoot, target);
++                boolean deleted = deleteSource && root.delete();
++                ui(() -> {
++                    Toast.makeText(ctx, getString(deleteSource && !deleted
++                            ? R.string.packs_copied_not_deleted : R.string.packs_moved, target.getName()),
++                            Toast.LENGTH_LONG).show();
++                    refreshPacks();
++                });
++            } catch (Exception e) {
++                Tools.showErrorRemote(e);
++            }
++        });
++    }
++
++    private void importPackZips(List<Uri> uris) {
++        Context ctx = requireContext().getApplicationContext();
++        boolean deleteSource = mDeleteSource.isChecked();
++        PojavApplication.sExecutorService.execute(() -> {
++            ContentResolver resolver = ctx.getContentResolver();
++            int ok = 0;
++            for (Uri uri : uris) {
++                String name = Tools.getFileName(ctx, uri);
++                if (name == null) name = "resourcepack.zip";
++                if (!name.toLowerCase(Locale.ROOT).endsWith(".zip")) name += ".zip";
++                try {
++                    if (!zipHasMcmeta(resolver, uri)) {
++                        String n = name;
++                        ui(() -> Toast.makeText(ctx, getString(R.string.packs_zip_no_mcmeta, n), Toast.LENGTH_LONG).show());
++                        continue;
++                    }
++                    copyUriToFile(resolver, uri, uniqueFile(mPacksDir, name));
++                    if (deleteSource) {
++                        try { DocumentsContract.deleteDocument(resolver, uri); } catch (Exception ignored) {}
++                    }
++                    ok++;
++                } catch (IOException e) {
++                    Tools.showErrorRemote(e);
++                }
++            }
++            int count = ok;
++            ui(() -> {
++                Toast.makeText(ctx, getString(R.string.packs_added_count, count), Toast.LENGTH_SHORT).show();
++                refreshPacks();
++            });
++        });
++    }
++
++    /** Find the folder that holds pack.mcmeta, looking into nested folders (common after unzipping) */
++    @Nullable
++    private static DocumentFile findPackRoot(DocumentFile dir, int depth) {
++        if (dir.findFile("pack.mcmeta") != null) return dir;
++        if (depth <= 0) return null;
++        for (DocumentFile child : dir.listFiles()) {
++            if (!child.isDirectory()) continue;
++            DocumentFile found = findPackRoot(child, depth - 1);
++            if (found != null) return found;
++        }
++        return null;
++    }
++
++    private static boolean zipHasMcmeta(ContentResolver resolver, Uri uri) throws IOException {
++        try (InputStream is = resolver.openInputStream(uri);
++             ZipInputStream zis = new ZipInputStream(is)) {
++            ZipEntry entry;
++            while ((entry = zis.getNextEntry()) != null) {
++                if (entry.getName().equals("pack.mcmeta")) return true;
++            }
++        }
++        return false;
++    }
++
++    private static void copyDocumentTree(ContentResolver resolver, DocumentFile src, File dst) throws IOException {
++        if (!dst.isDirectory() && !dst.mkdirs()) throw new IOException("Can't create " + dst);
++        for (DocumentFile child : src.listFiles()) {
++            String name = child.getName();
++            if (name == null) continue;
++            File out = new File(dst, name);
++            if (child.isDirectory()) copyDocumentTree(resolver, child, out);
++            else copyUriToFile(resolver, child.getUri(), out);
++        }
++    }
++
++    /* ---------------- helpers ---------------- */
++
++    private static void copyUriToFile(ContentResolver resolver, Uri uri, File out) throws IOException {
++        File parent = out.getParentFile();
++        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Can't create " + parent);
++        try (InputStream is = resolver.openInputStream(uri);
++             OutputStream os = new FileOutputStream(out)) {
++            if (is == null) throw new IOException("Can't open " + uri);
++            IOUtils.copy(is, os);
++        }
++    }
++
++    private static File uniqueFile(File dir, String name) {
++        File f = new File(dir, name);
++        if (!f.exists()) return f;
++        int dot = name.toLowerCase(Locale.ROOT).endsWith(".zip") ? name.length() - 4 : name.length();
++        for (int i = 2; ; i++) {
++            f = new File(dir, name.substring(0, dot) + " (" + i + ")" + name.substring(dot));
++            if (!f.exists()) return f;
++        }
++    }
++
++    private static String enc(String s) {
++        try {
++            return URLEncoder.encode(s, StandardCharsets.UTF_8.name());
++        } catch (Exception e) {
++            return s;
++        }
++    }
++
++    private static String str(JsonObject o, String key) {
++        JsonElement e = o.get(key);
++        return e == null || e.isJsonNull() ? "" : e.getAsString();
++    }
++
++    private void toast(int res) {
++        Context ctx = getContext();
++        if (ctx != null) Toast.makeText(ctx, res, Toast.LENGTH_LONG).show();
++    }
++
++    private void ui(Runnable r) {
++        Tools.runOnUiThread(() -> {
++            if (isAdded()) r.run();
++        });
++    }
++}
+diff --git a/app_pojavlauncher/src/main/res/layout/fragment_launcher.xml b/app_pojavlauncher/src/main/res/layout/fragment_launcher.xml
+index 72f9aa9..1ffbac6 100644
+--- a/app_pojavlauncher/src/main/res/layout/fragment_launcher.xml
++++ b/app_pojavlauncher/src/main/res/layout/fragment_launcher.xml
+@@ -67,13 +67,21 @@
+ 				android:text="@string/main_install_jar_file"
+ 				app:layout_constraintTop_toBottomOf="@id/custom_control_button" />
+ 
++			<com.kdt.mcgui.LauncherMenuButton
++				android:id="@+id/mods_manager_button"
++				style="@style/LauncherMenuButton.Universal"
++				android:layout_width="match_parent"
++				android:drawableStart="@drawable/ic_add_modded"
++				android:text="@string/main_mods_manager"
++				app:layout_constraintTop_toBottomOf="@id/install_jar_button" />
++
+ 			<com.kdt.mcgui.LauncherMenuButton
+ 				android:id="@+id/share_logs_button"
+ 				style="@style/LauncherMenuButton.Universal"
+ 				android:layout_width="match_parent"
+ 				android:drawableStart="@drawable/ic_px_sharelog"
+ 				android:text="@string/main_share_logs"
+-				app:layout_constraintTop_toBottomOf="@id/install_jar_button" />
++				app:layout_constraintTop_toBottomOf="@id/mods_manager_button" />
+ 
+ 			<com.kdt.mcgui.LauncherMenuButton
+ 				android:id="@+id/open_files_button"
+diff --git a/app_pojavlauncher/src/main/res/layout/fragment_mods_manager.xml b/app_pojavlauncher/src/main/res/layout/fragment_mods_manager.xml
+new file mode 100644
+index 0000000..cf9df02
+--- /dev/null
++++ b/app_pojavlauncher/src/main/res/layout/fragment_mods_manager.xml
+@@ -0,0 +1,124 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:orientation="vertical"
++    android:padding="@dimen/padding_medium"
++    android:background="@color/background_app">
++
++    <TextView
++        android:id="@+id/mods_instance_info"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:padding="@dimen/padding_medium"
++        android:textStyle="bold" />
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="horizontal">
++        <Button
++            android:id="@+id/mods_tab_installed"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/mods_tab_installed" />
++        <Button
++            android:id="@+id/mods_tab_search"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/mods_tab_search" />
++        <Button
++            android:id="@+id/mods_tab_packs"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:text="@string/mods_tab_resourcepacks" />
++    </LinearLayout>
++
++    <!-- Installed mods -->
++    <LinearLayout
++        android:id="@+id/mods_panel_installed"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1"
++        android:orientation="vertical">
++        <Button
++            android:id="@+id/mods_add_jar"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/mods_add_from_files" />
++        <ListView
++            android:id="@+id/mods_installed_list"
++            android:layout_width="match_parent"
++            android:layout_height="match_parent" />
++    </LinearLayout>
++
++    <!-- Modrinth search -->
++    <LinearLayout
++        android:id="@+id/mods_panel_search"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1"
++        android:orientation="vertical"
++        android:visibility="gone">
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="horizontal">
++            <EditText
++                android:id="@+id/mods_search_input"
++                android:layout_width="0dp"
++                android:layout_height="wrap_content"
++                android:layout_weight="1"
++                android:hint="@string/mods_search_hint"
++                android:imeOptions="actionSearch"
++                android:inputType="text" />
++            <Button
++                android:id="@+id/mods_search_button"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/mods_search_button" />
++        </LinearLayout>
++        <TextView
++            android:id="@+id/mods_search_status"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:padding="@dimen/padding_small" />
++        <ListView
++            android:id="@+id/mods_search_list"
++            android:layout_width="match_parent"
++            android:layout_height="match_parent" />
++    </LinearLayout>
++
++    <!-- Resource packs -->
++    <LinearLayout
++        android:id="@+id/mods_panel_packs"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1"
++        android:orientation="vertical"
++        android:visibility="gone">
++        <Button
++            android:id="@+id/packs_pick_folder"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/packs_pick_folder" />
++        <Button
++            android:id="@+id/packs_pick_zip"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/packs_pick_zip" />
++        <CheckBox
++            android:id="@+id/packs_delete_source"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:checked="true"
++            android:text="@string/packs_delete_source" />
++        <ListView
++            android:id="@+id/packs_installed_list"
++            android:layout_width="match_parent"
++            android:layout_height="match_parent" />
++    </LinearLayout>
++</LinearLayout>
+diff --git a/app_pojavlauncher/src/main/res/values-ru/strings.xml b/app_pojavlauncher/src/main/res/values-ru/strings.xml
+index 2eee22c..49cd129 100644
+--- a/app_pojavlauncher/src/main/res/values-ru/strings.xml
++++ b/app_pojavlauncher/src/main/res/values-ru/strings.xml
+@@ -503,4 +503,40 @@
+     <string name="pref_clean_partfiles_subtitle_wait">Очистить кеш недозагруженных файлов. Рассчёт используемого места…</string>
+     <string name="pref_clean_partfiles_subtitle">Очистить кеш недозагруженных файлов. В данный момент используется %.2f МБ</string>
+     <string name="clean_partfiles_wait">Очистка кеша скачиваний…</string>
++
++    <!-- Mods manager -->
++    <string name="main_mods_manager">Моды и ресурспаки</string>
++    <string name="mods_tab_installed">Моды</string>
++    <string name="mods_tab_search">Modrinth</string>
++    <string name="mods_tab_resourcepacks">Ресурспаки</string>
++    <string name="mods_instance_info">%1$s · %2$s · %3$s</string>
++    <string name="mods_loader_vanilla">ваниль</string>
++    <string name="mods_add_from_files">Добавить .jar из файлов</string>
++    <string name="mods_empty">Модов нет</string>
++    <string name="mods_enable">Включить</string>
++    <string name="mods_disable">Выключить</string>
++    <string name="mods_delete">Удалить</string>
++    <string name="mods_action_failed">Не получилось</string>
++    <string name="mods_added_count">Добавлено модов: %d</string>
++    <string name="mods_search_hint">Название мода</string>
++    <string name="mods_search_button">Найти</string>
++    <string name="mods_searching">Ищу…</string>
++    <string name="mods_found_count">Найдено: %d. Нажми на мод, чтобы установить</string>
++    <string name="mods_search_failed">Ошибка поиска: %s</string>
++    <string name="mods_install">Установить</string>
++    <string name="mods_downloading">Скачиваю…</string>
++    <string name="mods_installed_list">Установлено: %s</string>
++    <string name="mods_install_failed">Ошибка установки: %s</string>
++    <string name="mods_no_compatible">Нет подходящей версии для %s</string>
++    <string name="mods_vanilla_warning">У этой версии нет загрузчика модов. Сначала поставь Fabric/Forge/NeoForge/Quilt</string>
++    <string name="packs_pick_folder">Выбрать папку ресурспака (Download)</string>
++    <string name="packs_pick_zip">Выбрать .zip ресурспака</string>
++    <string name="packs_delete_source">Удалять из Download после копирования (перемещение)</string>
++    <string name="packs_empty">Ресурспаков нет</string>
++    <string name="packs_delete_confirm">Удалить этот ресурспак?</string>
++    <string name="packs_no_mcmeta">Не найден pack.mcmeta — это не папка ресурспака</string>
++    <string name="packs_zip_no_mcmeta">%s — не ресурспак (нет pack.mcmeta)</string>
++    <string name="packs_moved">Перемещено в resourcepacks: %s</string>
++    <string name="packs_copied_not_deleted">%s скопирован, но оригинал удалить не удалось</string>
++    <string name="packs_added_count">Добавлено ресурспаков: %d</string>
+ </resources>
+diff --git a/app_pojavlauncher/src/main/res/values/strings.xml b/app_pojavlauncher/src/main/res/values/strings.xml
+index faa1b38..7daffa4 100644
+--- a/app_pojavlauncher/src/main/res/values/strings.xml
++++ b/app_pojavlauncher/src/main/res/values/strings.xml
+@@ -596,4 +596,40 @@
+     <string name="pref_clean_partfiles_subtitle">Clear partially downloaded game files. %.2f MB of space in use</string>
+     <string name="clean_partfiles_wait">Clearing download cache…</string>
+     <string name="warn_auth_type_missing">%s is not available, using local account</string>
++
++    <!-- Mods manager -->
++    <string name="main_mods_manager">Mods &amp; resource packs</string>
++    <string name="mods_tab_installed">Mods</string>
++    <string name="mods_tab_search">Modrinth</string>
++    <string name="mods_tab_resourcepacks">Packs</string>
++    <string name="mods_instance_info">%1$s · %2$s · %3$s</string>
++    <string name="mods_loader_vanilla">vanilla</string>
++    <string name="mods_add_from_files">Add .jar from files</string>
++    <string name="mods_empty">No mods installed</string>
++    <string name="mods_enable">Enable</string>
++    <string name="mods_disable">Disable</string>
++    <string name="mods_delete">Delete</string>
++    <string name="mods_action_failed">Action failed</string>
++    <string name="mods_added_count">Mods added: %d</string>
++    <string name="mods_search_hint">Mod name</string>
++    <string name="mods_search_button">Search</string>
++    <string name="mods_searching">Searching…</string>
++    <string name="mods_found_count">Found: %d. Tap a mod to install it</string>
++    <string name="mods_search_failed">Search failed: %s</string>
++    <string name="mods_install">Install</string>
++    <string name="mods_downloading">Downloading…</string>
++    <string name="mods_installed_list">Installed: %s</string>
++    <string name="mods_install_failed">Install failed: %s</string>
++    <string name="mods_no_compatible">No compatible version for %s</string>
++    <string name="mods_vanilla_warning">This instance has no mod loader. Install Fabric/Forge/NeoForge/Quilt first</string>
++    <string name="packs_pick_folder">Pick resource pack folder (Download)</string>
++    <string name="packs_pick_zip">Pick resource pack .zip</string>
++    <string name="packs_delete_source">Remove from Download after copying (move)</string>
++    <string name="packs_empty">No resource packs</string>
++    <string name="packs_delete_confirm">Delete this resource pack?</string>
++    <string name="packs_no_mcmeta">pack.mcmeta not found: this is not a resource pack folder</string>
++    <string name="packs_zip_no_mcmeta">%s is not a resource pack (no pack.mcmeta)</string>
++    <string name="packs_moved">Moved to resourcepacks: %s</string>
++    <string name="packs_copied_not_deleted">Copied %s, but the original could not be removed</string>
++    <string name="packs_added_count">Resource packs added: %d</string>
+ </resources>
